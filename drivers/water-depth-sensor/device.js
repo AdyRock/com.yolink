@@ -138,7 +138,7 @@ module.exports = class WaterDepthSensorDevice extends YoLinkDevice
 		}
 		else
 		{
-			mqttData = mqttMessage.data.state;
+			mqttData = mqttMessage.data?.state;
 			deviceId = mqttMessage.targetDevice;
 		}
 
@@ -159,12 +159,18 @@ module.exports = class WaterDepthSensorDevice extends YoLinkDevice
 			this.setCapabilityValue('measure_battery', batteryLevel).catch(this.error);
 		}
 
-		if (mqttData.state)
+		// A WaterDepthSensor.Report / .Alert event carries waterDepth and alarm directly in data,
+		// and a getState response has already been unwrapped to its state object above.
+		// Accept a nested state object as well, in case a message arrives still wrapped.
+		const reading = (mqttData && typeof mqttData.state === 'object' && mqttData.state !== null) ? mqttData.state : mqttData;
+
+		// Messages without a depth (e.g. a settings acknowledgement) must not touch the reading
+		if (reading && Number.isFinite(reading.waterDepth))
 		{
-			const depthInCm = this.calculateDepthInCm(mqttData.state.waterDepth, settings.sensorRange, settings.liquidDensity);
+			const depthInCm = this.calculateDepthInCm(reading.waterDepth, settings.sensorRange, settings.liquidDensity);
 			const displayValue = this.calculateDisplayValue(depthInCm);
 			this.setCapabilityValue('measure_water_depth', displayValue).catch(this.error);
-			this.setWaterAlarms(depthInCm, mqttData.state.alarm.lowAlarm, mqttData.state.alarm.highAlarm, settings);
+			this.setWaterAlarms(depthInCm, reading.alarm?.lowAlarm, reading.alarm?.highAlarm, settings);
 		}
 
 		return true;
@@ -216,7 +222,15 @@ module.exports = class WaterDepthSensorDevice extends YoLinkDevice
 			? depthInMeters >= highThreshold
 			: yolinkHighAlarm;
 
-		this.setCapabilityValue('alarm_water.low', lowAlarm).catch(this.error);
-		this.setCapabilityValue('alarm_water.high', highAlarm).catch(this.error);
+		// When falling back to YoLink's flags, a message without them leaves the alarm as it was
+		if (typeof lowAlarm === 'boolean')
+		{
+			this.setCapabilityValue('alarm_water.low', lowAlarm).catch(this.error);
+		}
+
+		if (typeof highAlarm === 'boolean')
+		{
+			this.setCapabilityValue('alarm_water.high', highAlarm).catch(this.error);
+		}
 	}
 };

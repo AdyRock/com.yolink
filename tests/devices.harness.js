@@ -24,6 +24,7 @@ Module._load = function patchedModuleLoad(request, parent, isMain)
 
 const YoLinkDriver = require('../drivers/yoLinkDriver');
 const THDevice = require('../drivers/temperature-and-humidity/device');
+const WaterDepthDevice = require('../drivers/water-depth-sensor/device');
 const WaterMeterDevice = require('../drivers/water-meter-controller/device');
 const WaterMeterDriver = require('../drivers/water-meter-controller/driver');
 const waterMeterFlows = require('../drivers/water-meter-controller/driver.flow.compose.json');
@@ -117,6 +118,160 @@ async function testHumidityRestoredWhenReportedLater()
 	const { device, caps } = createTHDevice(['measure_temperature', 'measure_battery']);
 	await device.updateHumidity(30);
 	assert(caps.get('measure_humidity') === 30, 'Expected humidity to be added back when a value is reported');
+}
+
+async function testTemperatureAlertUpdatesReading()
+{
+	const { device, caps } = createTHDevice(['measure_temperature', 'measure_battery']);
+	device.getData = () => ({ id: 'th-1' });
+	device.setAvailable = async () =>
+	{};
+	device.driver = new YoLinkDriver();
+
+	await device.processMQTTMessage({
+		event: 'THSensor.Report',
+		deviceId: 'th-1',
+		data: { state: 'normal', battery: 4, temperature: 36.4, humidity: 0 },
+	});
+	assert(caps.get('measure_temperature') === 36.4, 'Expected a report to set the temperature');
+
+	// Limit crossed: the sensor sends an Alert instead of a Report, with the same readings
+	const handled = await device.processMQTTMessage({
+		event: 'THSensor.Alert',
+		deviceId: 'th-1',
+		data: { state: 'alert', alarm: { highTemp: true }, battery: 2, temperature: 37.4, humidity: 0 },
+	});
+	assert(handled === true, 'Expected the alert to be handled');
+	assert(caps.get('measure_temperature') === 37.4, 'Expected an alert to update the temperature');
+	assert(caps.get('measure_battery') === 50, 'Expected an alert to update the battery');
+
+	// Batched history records are not a current reading and must not change it
+	await device.processMQTTMessage({
+		event: 'THSensor.DataRecord',
+		deviceId: 'th-1',
+		data: { records: [{ temperature: 30, humidity: 0, time: '2026-01-01T00:00:00.000Z' }] },
+	});
+	assert(caps.get('measure_temperature') === 37.4, 'Expected a data record to leave the temperature unchanged');
+
+	const ignored = await device.processMQTTMessage({ event: 'THSensor.Alert', deviceId: 'other', data: { temperature: 10 } });
+	assert(ignored === false, 'Expected a message for another device to be ignored');
+	assert(caps.get('measure_temperature') === 37.4, 'Expected another device\'s alert to leave the temperature unchanged');
+}
+
+function createWaterDepthDevice(settings = {})
+{
+	const device = new WaterDepthDevice();
+	const caps = new Map([
+		['measure_water_depth', null],
+		['alarm_water.low', null],
+		['alarm_water.high', null],
+		['measure_battery', null],
+	]);
+	device.getData = () => ({ id: 'depth-1' });
+	device.getSettings = () => ({
+		sensorRange: '0.5',
+		liquidDensity: 1,
+		tankDepth: 3,
+		lowDepthThreshold: 1.7,
+		highDepthThreshold: 1.95,
+		...settings,
+	});
+	device.setCapabilityValue = async (capability, value) =>
+	{
+		if (!caps.has(capability))
+		{
+			throw new Error(`Missing capability ${capability}`);
+		}
+		caps.set(capability, value);
+	};
+	device.setAvailable = async () =>
+	{};
+	device.error = () =>
+	{};
+	device.driver = new YoLinkDriver();
+	device.homey = { app: { updateLog: () =>
+	{} } };
+	return { device, caps };
+}
+
+function waterDepthReport(waterDepth, alarm = { highAlarm: false, lowAlarm: false, detectorError: false, reminder: false })
+{
+	// Shape of a live WaterDepthSensor.Report: the readings sit directly in data, there is no data.state
+	return {
+		event: 'WaterDepthSensor.Report',
+		deviceId: 'depth-1',
+		data: {
+			alarm,
+			battery: 4,
+			waterDepth,
+			alarmSettings: { standby: 0, interval: 0, high: 406, low: 336 },
+			reportInterval: 60,
+		},
+	};
+}
+
+async function testWaterDepthReportUpdatesDepthAndAlarms()
+{
+	const { device, caps } = createWaterDepthDevice();
+
+	assert(await device.processMQTTMessage(waterDepthReport(380)) === true, 'Expected the report to be handled');
+	assert(Math.abs(caps.get('measure_water_depth') - 1.9) < 1e-9, `Expected 1.9 m, got ${caps.get('measure_water_depth')}`);
+	assert(caps.get('alarm_water.low') === false, 'Expected no low alarm at 1.9 m');
+	assert(caps.get('alarm_water.high') === false, 'Expected no high alarm at 1.9 m');
+	assert(caps.get('measure_battery') === 100, 'Expected the battery to be updated');
+
+	// The level falls below the Homey-side low threshold (1.7 m)
+	await device.processMQTTMessage(waterDepthReport(330, { highAlarm: false, lowAlarm: true }));
+	assert(Math.abs(caps.get('measure_water_depth') - 1.65) < 1e-9, `Expected 1.65 m, got ${caps.get('measure_water_depth')}`);
+	assert(caps.get('alarm_water.low') === true, 'Expected the low alarm at 1.65 m');
+	assert(caps.get('alarm_water.high') === false, 'Expected no high alarm at 1.65 m');
+
+	// And rises above the high threshold (1.95 m)
+	await device.processMQTTMessage(waterDepthReport(400));
+	assert(Math.abs(caps.get('measure_water_depth') - 2) < 1e-9, `Expected 2 m, got ${caps.get('measure_water_depth')}`);
+	assert(caps.get('alarm_water.low') === false, 'Expected the low alarm to clear at 2 m');
+	assert(caps.get('alarm_water.high') === true, 'Expected the high alarm at 2 m');
+
+	const ignored = await device.processMQTTMessage({ ...waterDepthReport(100), deviceId: 'other' });
+	assert(ignored === false, 'Expected a report for another device to be ignored');
+	assert(Math.abs(caps.get('measure_water_depth') - 2) < 1e-9, 'Expected another device\'s report to leave the depth unchanged');
+}
+
+async function testWaterDepthStateResponseUpdatesDepth()
+{
+	const { device, caps } = createWaterDepthDevice();
+
+	// A getState response has no event and nests the readings in data.state
+	await device.processMQTTMessage({
+		targetDevice: 'depth-1',
+		data: { online: true, state: { alarm: { highAlarm: false, lowAlarm: true }, battery: 3, waterDepth: 320 } },
+	});
+	assert(Math.abs(caps.get('measure_water_depth') - 1.6) < 1e-9, `Expected 1.6 m, got ${caps.get('measure_water_depth')}`);
+	assert(caps.get('alarm_water.low') === true, 'Expected the low alarm at 1.6 m');
+	assert(caps.get('measure_battery') === 75, 'Expected the battery to be updated');
+}
+
+async function testWaterDepthFallsBackToYoLinkAlarms()
+{
+	const { device, caps } = createWaterDepthDevice({ lowDepthThreshold: 0, highDepthThreshold: 0 });
+
+	await device.processMQTTMessage(waterDepthReport(330, { highAlarm: false, lowAlarm: true }));
+	assert(caps.get('alarm_water.low') === true, 'Expected YoLink\'s low alarm to be used when no threshold is set');
+	assert(caps.get('alarm_water.high') === false, 'Expected YoLink\'s high alarm to be used when no threshold is set');
+
+	// A message without a depth (settings acknowledgement) must not reset the reading or the alarms
+	await device.processMQTTMessage({
+		event: 'WaterDepthSensor.setSettings',
+		deviceId: 'depth-1',
+		data: { alarmSettings: { standby: 0, interval: 0, high: 406, low: 336 } },
+	});
+	assert(Math.abs(caps.get('measure_water_depth') - 1.65) < 1e-9, 'Expected the depth to be unchanged');
+	assert(caps.get('alarm_water.low') === true, 'Expected the low alarm to be unchanged');
+
+	// A depth without alarm flags updates the depth and leaves the alarms as they were
+	await device.processMQTTMessage({ event: 'WaterDepthSensor.Report', deviceId: 'depth-1', data: { waterDepth: 380 } });
+	assert(Math.abs(caps.get('measure_water_depth') - 1.9) < 1e-9, 'Expected the depth to be updated');
+	assert(caps.get('alarm_water.low') === true, 'Expected the low alarm to be unchanged without YoLink flags');
 }
 
 function createWaterMeterDevice()
@@ -511,6 +666,10 @@ async function main()
 	results.push(await runTest('humidity removed for temperature-only sensor', testHumidityRemovedForTemperatureOnlySensor));
 	results.push(await runTest('humidity kept for humidity sensor', testHumidityKeptForHumiditySensor));
 	results.push(await runTest('humidity restored when reported later', testHumidityRestoredWhenReportedLater));
+	results.push(await runTest('temperature alert updates the reading', testTemperatureAlertUpdatesReading));
+	results.push(await runTest('water depth report updates depth and alarms', testWaterDepthReportUpdatesDepthAndAlarms));
+	results.push(await runTest('water depth state response updates depth', testWaterDepthStateResponseUpdatesDepth));
+	results.push(await runTest('water depth falls back to YoLink alarms and ignores messages without a depth', testWaterDepthFallsBackToYoLinkAlarms));
 	results.push(await runTest('water meter capabilities migrate and restore state', testWaterMeterMigrationAndState));
 	results.push(await runTest('water meter adds only valid reported optional capabilities', testWaterMeterDynamicCapabilities));
 	results.push(await runTest('water meter initializes from direct YoLink state response', testWaterMeterDirectStartupResponse));

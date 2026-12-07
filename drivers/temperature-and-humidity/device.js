@@ -127,8 +127,11 @@ module.exports = class THDevice extends YoLinkDevice
 		// Log the device status
 		this.homey.app.updateLog(`TemperatureAndHumidityDevice MQTT message received: ${JSON.stringify(mqttMessage)}`);
 
-		// Process the MQTT message
-		if (mqttMessage.event === 'THSensor.Report')
+		// Process the MQTT message.
+		// THSensor.Alert is sent when a temperature / humidity limit is crossed and carries the same
+		// readings as a report. The sensor counts it as its last sent value, so ignoring it leaves
+		// Homey a full reporting step behind until the next THSensor.Report.
+		if (mqttMessage.data && (mqttMessage.event === 'THSensor.Report' || mqttMessage.event === 'THSensor.Alert'))
 		{
 			if (typeof mqttMessage.data.temperature === 'number')
 			{
