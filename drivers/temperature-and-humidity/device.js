@@ -75,6 +75,13 @@ module.exports = class THDevice extends YoLinkDevice
 		this.setCapabilityValue('measure_temperature', state.data.state.temperature).catch(this.error);
 		await this.updateHumidity(state.data.state.humidity);
 
+		// The cloud state holds the sensor's last report, so the reading is as old as that report
+		const reportedAt = Date.parse(state.data.reportAt);
+		if (Number.isFinite(reportedAt))
+		{
+			this.lastReadingAt = reportedAt;
+		}
+
 		// The returned battery is a level between 0 and 4 (0 = empty), so convert to 0 to 100
 		const batteryLevel = this.driver.getBatteryPercentage(state.data.state.battery);
 		if (batteryLevel !== null)
@@ -83,6 +90,39 @@ module.exports = class THDevice extends YoLinkDevice
 		}
 
 		return true;
+	}
+
+	// THSensor.DataRecord is a batch of the readings the sensor logged since its last upload, each
+	// with its own time. Use the newest one as the current reading, unless a report or alert that is
+	// newer than that record has already been applied.
+	async applyNewestRecord(records)
+	{
+		if (!Array.isArray(records))
+		{
+			return;
+		}
+
+		let newest = null;
+		let newestAt = -Infinity;
+		for (const record of records)
+		{
+			// A record without a usable time cannot be ordered against the last report, so skip it
+			const recordedAt = Date.parse(record?.time);
+			if (typeof record?.temperature === 'number' && Number.isFinite(recordedAt) && recordedAt > newestAt)
+			{
+				newest = record;
+				newestAt = recordedAt;
+			}
+		}
+
+		if (!newest || (Number.isFinite(this.lastReadingAt) && newestAt <= this.lastReadingAt))
+		{
+			return;
+		}
+
+		this.lastReadingAt = newestAt;
+		this.setCapabilityValue('measure_temperature', newest.temperature).catch(this.error);
+		await this.updateHumidity(newest.humidity);
 	}
 
 	// Temperature-only models (e.g. probe sensors) use the THSensor type but always report a humidity of 0.
@@ -127,12 +167,16 @@ module.exports = class THDevice extends YoLinkDevice
 		// Log the device status
 		this.homey.app.updateLog(`TemperatureAndHumidityDevice MQTT message received: ${JSON.stringify(mqttMessage)}`);
 
-		// Process the MQTT message
-		if (mqttMessage.event === 'THSensor.Report')
+		// Process the MQTT message.
+		// THSensor.Alert is sent when a temperature / humidity limit is crossed and carries the same
+		// readings as a report. The sensor counts it as its last sent value, so ignoring it leaves
+		// Homey a full reporting step behind until the next THSensor.Report.
+		if (mqttMessage.data && (mqttMessage.event === 'THSensor.Report' || mqttMessage.event === 'THSensor.Alert'))
 		{
 			if (typeof mqttMessage.data.temperature === 'number')
 			{
 				this.setCapabilityValue('measure_temperature', mqttMessage.data.temperature).catch(this.error);
+				this.lastReadingAt = Number.isFinite(mqttMessage.time) ? mqttMessage.time : Date.now();
 			}
 			await this.updateHumidity(mqttMessage.data.humidity);
 			const batteryLevel = this.driver.getBatteryPercentage(mqttMessage.data.battery);
@@ -140,6 +184,12 @@ module.exports = class THDevice extends YoLinkDevice
 			{
 				this.setCapabilityValue('measure_battery', batteryLevel).catch(this.error);
 			}
+		}
+		// A sensor only reports when its reading moves by a whole reporting step (or every few hours),
+		// so between reports the record batches are the only news of a reading that is drifting slowly.
+		else if (mqttMessage.data && mqttMessage.event === 'THSensor.DataRecord')
+		{
+			await this.applyNewestRecord(mqttMessage.data.records);
 		}
 		return true;
 	}
