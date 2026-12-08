@@ -145,17 +145,107 @@ async function testTemperatureAlertUpdatesReading()
 	assert(caps.get('measure_temperature') === 37.4, 'Expected an alert to update the temperature');
 	assert(caps.get('measure_battery') === 50, 'Expected an alert to update the battery');
 
-	// Batched history records are not a current reading and must not change it
-	await device.processMQTTMessage({
-		event: 'THSensor.DataRecord',
-		deviceId: 'th-1',
-		data: { records: [{ temperature: 30, humidity: 0, time: '2026-01-01T00:00:00.000Z' }] },
-	});
-	assert(caps.get('measure_temperature') === 37.4, 'Expected a data record to leave the temperature unchanged');
-
 	const ignored = await device.processMQTTMessage({ event: 'THSensor.Alert', deviceId: 'other', data: { temperature: 10 } });
 	assert(ignored === false, 'Expected a message for another device to be ignored');
 	assert(caps.get('measure_temperature') === 37.4, 'Expected another device\'s alert to leave the temperature unchanged');
+}
+
+function recordBatch(records, deviceId = 'th-1')
+{
+	return { event: 'THSensor.DataRecord', time: Date.parse('2026-01-01T12:00:00.000Z'), deviceId, data: { records } };
+}
+
+async function testTemperatureDataRecordUpdatesReading()
+{
+	const { device, caps } = createTHDevice(['measure_temperature', 'measure_battery']);
+	device.getData = () => ({ id: 'th-1' });
+	device.setAvailable = async () =>
+	{};
+	device.driver = new YoLinkDriver();
+
+	await device.processMQTTMessage({
+		event: 'THSensor.Report',
+		time: Date.parse('2026-01-01T10:00:00.000Z'),
+		deviceId: 'th-1',
+		data: { state: 'normal', battery: 4, temperature: 34.8, humidity: 0 },
+	});
+
+	// The reading drifts without moving a whole reporting step, so no report follows.
+	// The newest record becomes the reading, whatever its position in the batch.
+	const handled = await device.processMQTTMessage(recordBatch([
+		{ temperature: 34.9, humidity: 0, time: '2026-01-01T10:36:10.000Z' },
+		{ temperature: 35.2, humidity: 0, time: '2026-01-01T10:41:10.000Z' },
+		{ temperature: 35.0, humidity: 0, time: '2026-01-01T10:31:10.000Z' },
+	]));
+	assert(handled === true, 'Expected the record batch to be handled');
+	assert(caps.get('measure_temperature') === 35.2, 'Expected the newest record to become the reading');
+
+	// A batch holding nothing newer than the reading already shown changes nothing
+	await device.processMQTTMessage(recordBatch([{ temperature: 30, humidity: 0, time: '2026-01-01T10:41:10.000Z' }]));
+	assert(caps.get('measure_temperature') === 35.2, 'Expected a record that is not newer to be ignored');
+
+	// An alert arrives, then a batch whose records were all taken before it
+	await device.processMQTTMessage({
+		event: 'THSensor.Alert',
+		time: Date.parse('2026-01-01T11:14:00.000Z'),
+		deviceId: 'th-1',
+		data: { state: 'alert', alarm: { highTemp: true }, battery: 4, temperature: 37, humidity: 0 },
+	});
+	await device.processMQTTMessage(recordBatch([
+		{ temperature: 36.6, humidity: 0, time: '2026-01-01T11:06:10.000Z' },
+		{ temperature: 36.8, humidity: 0, time: '2026-01-01T11:11:10.000Z' },
+	]));
+	assert(caps.get('measure_temperature') === 37, 'Expected records older than the alert to leave its reading in place');
+
+	// Records that cannot be ordered or carry no temperature are skipped, and a malformed batch is harmless
+	await device.processMQTTMessage(recordBatch([
+		{ temperature: 20, humidity: 0 },
+		{ temperature: 21, humidity: 0, time: 'not a time' },
+		{ humidity: 0, time: '2026-01-01T11:30:00.000Z' },
+		null,
+	]));
+	await device.processMQTTMessage(recordBatch(undefined));
+	await device.processMQTTMessage({ event: 'THSensor.DataRecord', deviceId: 'th-1' });
+	assert(caps.get('measure_temperature') === 37, 'Expected unusable records to leave the temperature unchanged');
+
+	const ignored = await device.processMQTTMessage(recordBatch([{ temperature: 10, humidity: 0, time: '2026-01-01T11:45:00.000Z' }], 'other'));
+	assert(ignored === false, 'Expected a record batch for another device to be ignored');
+	assert(caps.get('measure_temperature') === 37, 'Expected another device\'s records to leave the temperature unchanged');
+
+	// A humidity sensor takes its humidity from the same record
+	const humid = createTHDevice(['measure_temperature', 'measure_humidity', 'measure_battery']);
+	humid.device.getData = () => ({ id: 'th-1' });
+	humid.device.setAvailable = async () =>
+	{};
+	humid.device.driver = new YoLinkDriver();
+	await humid.device.processMQTTMessage(recordBatch([{ temperature: 22.5, humidity: 48, time: '2026-01-01T11:41:10.000Z' }]));
+	assert(humid.caps.get('measure_temperature') === 22.5, 'Expected the record to set the temperature');
+	assert(humid.caps.get('measure_humidity') === 48, 'Expected the record to set the humidity');
+}
+
+async function testTemperatureRecordOlderThanCloudStateIsIgnored()
+{
+	const { device, caps } = createTHDevice(['measure_temperature', 'measure_battery']);
+	device.getData = () => ({ id: 'th-1' });
+	device.getSettings = () => ({});
+	device.setAvailable = async () =>
+	{};
+	device.unsetWarning = async () =>
+	{};
+	device.driver = new YoLinkDriver();
+	device.driver.getState = async () => ({
+		data: { online: true, reportAt: '2026-01-01T10:20:00.000Z', state: { temperature: 37.1, humidity: 0, battery: 4 } },
+	});
+
+	// Start-up: the cloud state is the sensor's last report, taken at reportAt
+	assert((await device.updateState()) === true, 'Expected the state to be applied');
+	assert(caps.get('measure_temperature') === 37.1, 'Expected the cloud state to set the temperature');
+
+	await device.processMQTTMessage(recordBatch([{ temperature: 36.8, humidity: 0, time: '2026-01-01T10:16:10.000Z' }]));
+	assert(caps.get('measure_temperature') === 37.1, 'Expected a record older than the cloud state to be ignored');
+
+	await device.processMQTTMessage(recordBatch([{ temperature: 36.6, humidity: 0, time: '2026-01-01T10:41:10.000Z' }]));
+	assert(caps.get('measure_temperature') === 36.6, 'Expected a record newer than the cloud state to be applied');
 }
 
 function createWaterDepthDevice(settings = {})
@@ -667,6 +757,8 @@ async function main()
 	results.push(await runTest('humidity kept for humidity sensor', testHumidityKeptForHumiditySensor));
 	results.push(await runTest('humidity restored when reported later', testHumidityRestoredWhenReportedLater));
 	results.push(await runTest('temperature alert updates the reading', testTemperatureAlertUpdatesReading));
+	results.push(await runTest('temperature record batch updates the reading between reports', testTemperatureDataRecordUpdatesReading));
+	results.push(await runTest('temperature record older than the cloud state is ignored', testTemperatureRecordOlderThanCloudStateIsIgnored));
 	results.push(await runTest('water depth report updates depth and alarms', testWaterDepthReportUpdatesDepthAndAlarms));
 	results.push(await runTest('water depth state response updates depth', testWaterDepthStateResponseUpdatesDepth));
 	results.push(await runTest('water depth falls back to YoLink alarms and ignores messages without a depth', testWaterDepthFallsBackToYoLinkAlarms));
